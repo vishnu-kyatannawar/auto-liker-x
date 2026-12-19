@@ -48,6 +48,10 @@ fi
 #     for you to leave it (up to 30 minutes, then skips this hour quietly).
 #   - if the workspace cannot be named (no jq, no NIRI_SOCKET), the run is skipped with exit 3
 #     rather than opening the window in front of you.
+#   - the name is dropped however the run ends (EXIT, HUP, INT, TERM). Only a SIGKILL or a
+#     niri that stopped answering can leave it, and the next run drops it then.
+#   - runs never overlap (flock): an overlapping run would also fail on the browser profile
+#     already in use, so it skips quietly and leaves the name to the run that set it.
 # Return codes: 0 named, 1 cannot name, 2 you are on the empty last workspace.
 name_bot_workspace() {
   local workspaces output last
@@ -65,12 +69,23 @@ name_bot_workspace() {
   [ "$last" != null ] || return 1
   jq -e '.is_active' <<<"$last" >/dev/null && return 2
   niri msg action set-workspace-name --workspace "$(jq -r '.idx' <<<"$last")" bot || return 1
+  named=1
 }
 
 if [ -z "$NIRI_SOCKET" ] || ! command -v jq >/dev/null; then
   echo "$(date '+%F %T') niri is running but NIRI_SOCKET or jq is missing, so the bot window cannot be kept off your screen; skipping this run."
   exit 3
 fi
+exec 9>.run-visible.lock
+if ! flock -n 9; then
+  echo "$(date '+%F %T') The previous run is still going; skipping this run."
+  exit 0
+fi
+named=
+trap '[ -n "$named" ] && niri msg action unset-workspace-name bot' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 waited=0
 while :; do
   name_bot_workspace
@@ -88,9 +103,5 @@ while :; do
 done
 [ "$waited" -gt 0 ] && echo "$(date '+%F %T') Waited ${waited}s for you to leave the empty last niri workspace."
 
-# Drop the name however the run ends, so no named empty workspace is left behind.
-trap 'niri msg action unset-workspace-name bot' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-./linkedin-bot.AppImage
+# fd 9 is closed for the bot, so a browser left running after a crash cannot hold the lock.
+./linkedin-bot.AppImage 9>&-
