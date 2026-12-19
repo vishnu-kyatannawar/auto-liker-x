@@ -44,13 +44,20 @@ Seven source files in `src/`, structured as two mirror-image bots plus shared lo
 
 ### The "no local state" liking strategy
 
-The core trick (both bots): there is no local database of what's been liked. State lives in the platform itself via the like button's pressed state. Each run:
+The core trick (both bots): there is no local database of what's been liked. State lives in the platform itself via the like button's state. Each run:
 
-1. Scroll the page loading posts, scanning for the first already-liked post — its unique id (`data-urn` on LinkedIn, the post URL / shortcode on Instagram) marks the boundary.
-2. Everything ABOVE that boundary post is "new" and gets processed top-to-bottom; `likePost` re-checks the pressed state and skips anything already liked.
+1. Scroll the page loading posts, scanning for the first already-liked post, which marks the boundary. On LinkedIn the boundary is the post's position in the list (company posts carry no id in the page since Dec 2026); on Instagram it is the post URL / shortcode.
+2. Everything ABOVE that boundary post is "new" and gets processed top-to-bottom; `likePost` re-checks the like state and skips anything already liked.
 3. If no liked post is ever found, all loaded posts are treated as new.
 
-This makes runs idempotent and stateless, but couples the bots tightly to each platform's DOM: selectors (`div[data-urn*="activity"]`, `button[aria-label*="Like"]` + `aria-pressed`, Instagram's SVG `aria-label` probes) are the most fragile part of the codebase and the first suspect when "posts not found" or nothing gets liked.
+This makes runs idempotent and stateless, but couples the bots tightly to each platform's DOM: selectors are the most fragile part of the codebase and the first suspect when "posts not found" or nothing gets liked. LinkedIn's (constants at the top of `linkedin.ts`):
+
+- Posts: direct children of the `[data-testid^="organizationFeed"]` list that hold a reaction button (ads have none).
+- Like state: `button[aria-label^="Reaction button state"]` reads `...: no reaction` until liked, then names the reaction (`...: Like`). There is no `aria-pressed`. `likePost` re-reads the label after clicking and counts the like only if it changed.
+- Sort: a `role="button"` element named "Sort by: Top" opens a `role="menu"` with a "Recent" `menuitem`.
+- Scrolling: the page scrolls inside `main#workspace`, not the window, so `scrollFeed` scrolls the feed's scrollable ancestor. A batch of about ten posts loads every four or five 1500px scrolls.
+
+Instagram uses SVG `aria-label` probes.
 
 ### Sessions & login
 

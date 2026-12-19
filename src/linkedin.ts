@@ -1,4 +1,4 @@
-import { chromium, Browser, BrowserContext, Page } from 'playwright';
+import { chromium, Browser, BrowserContext, ElementHandle, Page } from 'playwright';
 import fs from 'fs';
 import path from 'path';
 import { windowOptions } from './browserWindow';
@@ -6,6 +6,31 @@ import { windowOptions } from './browserWindow';
 const CLOUDFLARE_FIX = 'Run the bot once with HEADLESS=false and tick "Verify you are human".';
 const SIGN_IN_FIX = 'Run the bot once with HEADLESS=false and sign in.';
 const MAX_ERROR_SCREENSHOTS = 50;
+
+// LinkedIn's company Posts page (layout since Dec 2026). The post list is a
+// role="list" element whose data-testid starts with "organizationFeed"; each
+// direct child is a post or an ad, and only posts have a reaction button.
+const FEED = '[data-testid^="organizationFeed"]';
+const REACTION_BUTTON = 'button[aria-label^="Reaction button state"]';
+const POST = `${FEED} > div:has(${REACTION_BUTTON})`;
+
+// The reaction button reads "Reaction button state: no reaction" until the
+// viewer reacts, then names the reaction ("Reaction button state: Like").
+// It has no aria-pressed.
+function isReacted(label: string | null): boolean {
+  return !!label && label.startsWith('Reaction button state') && !/no reaction\s*$/i.test(label);
+}
+
+async function reactionLabel(post: ElementHandle): Promise<string | null> {
+  const button = await post.$(REACTION_BUTTON);
+  return button ? button.getAttribute('aria-label') : null;
+}
+
+// Posts carry no id in the page, so logs name a post by its author and first words.
+async function describePost(post: ElementHandle): Promise<string> {
+  const text = await post.evaluate((el) => (el as HTMLElement).innerText || '');
+  return text.replace(/^\s*Feed post\s*/, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+}
 
 export interface PageResult {
   page: string;
@@ -172,27 +197,10 @@ export class LinkedInBot {
       // Sort posts by Recent
       await this.sortByRecent();
 
-      // Scroll down to find the last liked post and get the URN
-      const lastLikedPostUrn = await this.findLastLikedPostUrn();
+      // Load posts until the first one already liked, the boundary of new posts.
+      await this.loadPostsUntilReacted();
 
-      if (!lastLikedPostUrn) {
-        console.log('No liked posts found, will process all posts');
-      } else {
-        console.log(`Found last liked post with URN: ${lastLikedPostUrn}`);
-      }
-
-      // Scroll back to top to get all posts fresh
-      await this.page.evaluate(() => window.scrollTo(0, 0));
-      await this.page.waitForTimeout(2000);
-
-      // Scroll down a bit to load more posts
-      await this.page.evaluate(() => window.scrollBy(0, 1500));
-      await this.page.waitForTimeout(2000);
-      await this.page.evaluate(() => window.scrollBy(0, 1500));
-      await this.page.waitForTimeout(2000);
-
-      // Get all posts
-      const allPosts = await this.page.$$('div[data-urn*="activity"]');
+      const allPosts = await this.page.$$(POST);
       console.log(`Found ${allPosts.length} total posts on the page`);
 
       // The monitored pages always have posts, so none at all means the page
@@ -206,46 +214,31 @@ export class LinkedInBot {
         return result;
       }
 
-      // Find the index of the last liked post in current DOM
-      let lastLikedIndex = -1;
-      if (lastLikedPostUrn) {
-        for (let i = 0; i < allPosts.length; i++) {
-          const urn = await allPosts[i].getAttribute('data-urn');
-          if (urn === lastLikedPostUrn) {
-            lastLikedIndex = i;
-            console.log(`Last liked post is at index ${i} in current view`);
-            break;
-          }
+      // Posts carry no id in the page any more, so the boundary is a position:
+      // everything above the first reacted post is new (newest first).
+      let firstReactedIndex = -1;
+      for (let i = 0; i < allPosts.length; i++) {
+        if (isReacted(await reactionLabel(allPosts[i]))) {
+          firstReactedIndex = i;
+          break;
         }
       }
+      if (firstReactedIndex === -1) {
+        console.log('No liked posts found, will process all posts');
+      } else {
+        console.log(`Last liked post is at index ${firstReactedIndex}: ${await describePost(allPosts[firstReactedIndex])}`);
+      }
 
-      // Process only posts before the last liked one (newer posts)
-      // Don't reverse - we want to process from top (newest) to the liked post (oldest new)
-      const postsToProcess = lastLikedIndex === -1
+      const postsToProcess = firstReactedIndex === -1
         ? allPosts
-        : allPosts.slice(0, lastLikedIndex);
+        : allPosts.slice(0, firstReactedIndex);
 
       result.newPostsFound = postsToProcess.length;
       console.log(`Will process ${postsToProcess.length} new posts`);
 
-      // Debug: print URNs of posts we'll process
-      for (let i = 0; i < Math.min(3, postsToProcess.length); i++) {
-        const debugUrn = await postsToProcess[i].getAttribute('data-urn');
-        console.log(`  Post ${i}: ${debugUrn}`);
-      }
-
       for (const post of postsToProcess) {
         try {
-          // Extract post URN (unique identifier)
-          const urnAttribute = await post.getAttribute('data-urn');
-          if (!urnAttribute) {
-            console.log('Skipping post with no URN');
-            continue;
-          }
-
-          const postId = urnAttribute;
-
-          console.log(`Processing post: ${postId}`);
+          console.log(`Processing post: ${await describePost(post)}`);
 
           // Scroll the post into view
           await post.scrollIntoViewIfNeeded();
@@ -293,26 +286,31 @@ export class LinkedInBot {
     }
   }
 
-  private async likePost(postElement: any): Promise<boolean> {
+  private async likePost(postElement: ElementHandle): Promise<boolean> {
     try {
-      // Find the like button within the post
-      const likeButton = await postElement.$('button[aria-label*="Like"]');
+      const likeButton = await postElement.$(REACTION_BUTTON);
 
       if (!likeButton) {
         console.log('❌ Like button not found');
         return false;
       }
 
-      // Check if already liked
-      const ariaPressed = await likeButton.getAttribute('aria-pressed');
-      if (ariaPressed === 'true') {
+      if (isReacted(await likeButton.getAttribute('aria-label'))) {
         console.log('⚠️  Post already liked');
         return false;
       }
 
       await likeButton.click();
-      console.log('✓ Liked post');
       await this.page?.waitForTimeout(1000);
+
+      // The label is the only record of the like, so a click that didn't take
+      // must not be counted as one.
+      const after = await likeButton.getAttribute('aria-label');
+      if (!isReacted(after)) {
+        console.log(`❌ Clicked Like but the button still reads "${after}"`);
+        return false;
+      }
+      console.log('✓ Liked post');
       return true;
     } catch (error) {
       console.error('❌ Error liking post:', error);
@@ -320,77 +318,68 @@ export class LinkedInBot {
     }
   }
 
-  private async findLastLikedPostUrn(): Promise<string | null> {
-    if (!this.page) return null;
+  private async loadPostsUntilReacted(): Promise<void> {
+    if (!this.page) return;
 
     try {
       console.log('Scrolling to find last liked post...');
 
-      // Scroll to top first
-      await this.page.evaluate(() => window.scrollTo(0, 0));
-      await this.page.waitForTimeout(1000);
-
       let previousPostCount = 0;
+      let lastScrollMoved = true;
       let scrollAttempts = 0;
-      const maxScrollAttempts = 50; // Increased to allow more scrolling
+      const maxScrollAttempts = 50;
 
       while (scrollAttempts < maxScrollAttempts) {
-        // Get all posts currently loaded
-        const posts = await this.page.$$('div[data-urn*="activity"]');
+        const posts = await this.page.$$(POST);
         const currentPostCount = posts.length;
 
         console.log(`Checking ${currentPostCount} posts... (scroll attempt ${scrollAttempts + 1})`);
 
-        // Check each post for like status
         for (let i = 0; i < posts.length; i++) {
-          const post = posts[i];
-          try {
-            const likeButton = await post.$('button[aria-label*="Like"]');
-
-            if (likeButton) {
-              const ariaPressed = await likeButton.getAttribute('aria-pressed');
-              if (ariaPressed === 'true') {
-                // Get the URN of this liked post
-                const urn = await post.getAttribute('data-urn');
-                if (urn) {
-                  console.log(`✓ Found liked post at index ${i} (URN: ${urn})`);
-                  // Scroll this post into view
-                  await post.scrollIntoViewIfNeeded();
-                  await this.page.waitForTimeout(1000);
-                  return urn;
-                }
-              }
-            }
-          } catch (e) {
-            // Skip posts that cause errors
-            continue;
+          if (isReacted(await reactionLabel(posts[i]))) {
+            console.log(`✓ Found liked post at index ${i}`);
+            return;
           }
         }
 
-        // Check if we've loaded new posts
-        if (currentPostCount === previousPostCount) {
-          console.log(`No new posts loaded after scrolling (still at ${currentPostCount} posts)`);
+        // A batch of posts spans several scrolls, so an unchanged count only
+        // means the end once the scroll area can't move any further.
+        if (currentPostCount === previousPostCount && !lastScrollMoved) {
+          console.log(`No new posts loaded after scrolling to the bottom (still at ${currentPostCount} posts)`);
           console.log('⚠️  Reached end of available posts, no liked posts found');
-          break;
+          return;
         }
 
         previousPostCount = currentPostCount;
 
-        // Scroll down to load more posts
-        await this.page.evaluate(() => window.scrollBy(0, 1500));
-        await this.page.waitForTimeout(3000); // Increased wait time to allow posts to load
+        lastScrollMoved = await this.scrollFeed(1500);
+        await this.page.waitForTimeout(3000); // let the next posts load
         scrollAttempts++;
       }
 
-      if (scrollAttempts >= maxScrollAttempts) {
-        console.log('⚠️  Reached maximum scroll attempts, no liked posts found');
-      }
-
-      return null; // No liked post found
+      console.log('⚠️  Reached maximum scroll attempts, no liked posts found');
     } catch (error) {
       console.error('Error finding last liked post:', error);
-      return null;
     }
+  }
+
+  // The Posts page scrolls inside its own container, not the window, so
+  // window.scrollBy does nothing there and no further posts load.
+  // Returns false when the scroll area was already at the bottom.
+  private async scrollFeed(pixels: number): Promise<boolean> {
+    if (!this.page) return false;
+    return this.page.evaluate(({ feedSelector, px }) => {
+      let el = document.querySelector(feedSelector)?.parentElement || null;
+      while (el) {
+        const overflow = getComputedStyle(el).overflowY;
+        if ((overflow === 'auto' || overflow === 'scroll') && el.scrollHeight > el.clientHeight) break;
+        el = el.parentElement;
+      }
+      const scroller = el || document.scrollingElement || document.documentElement;
+      const before = scroller.scrollTop;
+      scroller.scrollBy(0, px);
+      return scroller.scrollTop !== before;
+    }, { feedSelector: FEED, px: pixels });
   }
 
   // Returns a reason when LinkedIn served a bot check or a sign-in wall instead of
@@ -452,28 +441,39 @@ export class LinkedInBot {
     try {
       console.log('Sorting posts by Recent...');
 
-      // Look for the sort dropdown button (usually says "Top" or "Recent")
-      const sortButton = await this.page.$('button[aria-label*="Sort by"], button:has-text("Sort by")');
+      // The control is a div with role="button" whose text reads "Sort by: Top".
+      const sortButton = this.page.getByRole('button', { name: /^Sort by/ }).first();
 
-      if (!sortButton) {
+      if (await sortButton.count() === 0) {
         console.log('Sort button not found, posts may already be sorted or page structure changed');
         return;
       }
 
-      // Click the sort button to open dropdown
-      await sortButton.click();
-      await this.page.waitForTimeout(1000);
-
-      // Click on "Recent" option
-      const recentOption = await this.page.$('div[role="menuitem"]:has-text("Recent"), button:has-text("Recent")');
-
-      if (recentOption) {
-        await recentOption.click();
-        console.log('✓ Sorted by Recent');
-        await this.page.waitForTimeout(2000); // Wait for posts to reload
-      } else {
-        console.log('Recent option not found in sort menu');
+      if (/Recent/.test(await sortButton.innerText())) {
+        console.log('✓ Already sorted by Recent');
+        return;
       }
+
+      // A click while the feed is still rendering can open nothing.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await sortButton.click();
+        await this.page.waitForTimeout(1000);
+        if (await sortButton.getAttribute('aria-expanded') === 'true') break;
+      }
+
+      const recentOption = this.page.getByRole('menuitem', { name: /^Recent$/ }).first();
+
+      if (await recentOption.count() === 0) {
+        console.log('Recent option not found in sort menu');
+        await this.page.keyboard.press('Escape');
+        return;
+      }
+
+      await recentOption.click();
+      await this.page.waitForTimeout(3000); // Wait for posts to reload
+      console.log(/Recent/.test(await sortButton.innerText())
+        ? '✓ Sorted by Recent'
+        : 'Clicked Recent but the sort control does not show it');
     } catch (error) {
       console.log('Could not sort by recent (this is optional):', error);
     }
