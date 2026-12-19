@@ -39,19 +39,58 @@ fi
 # "bot". A workspace named in niri's config appears at the top of the list, shifting
 # index-based workspace keys, so the run names the always-empty last workspace instead and
 # drops the name afterwards, which lets niri remove the workspace once the window is gone.
-named=
-if [ -n "$NIRI_SOCKET" ] && command -v jq >/dev/null; then
-  workspaces=$(niri msg -j workspaces)
-  if ! jq -e 'any(.[]; .name == "bot")' <<<"$workspaces" >/dev/null; then
-    output=$(niri msg -j focused-output | jq -r '.name')
-    last=$(jq -r --arg o "$output" '[.[] | select(.output == $o) | .idx] | max' <<<"$workspaces")
-    if [ "$last" != null ] && niri msg action set-workspace-name --workspace "$last" bot; then
-      named=1
-    fi
+# niri still focuses a window that opens on the workspace you are looking at when it has no
+# other window, and focus-follows-mouse focuses it under the pointer, so the bot must never
+# open on a workspace you can see:
+#   - a "bot" name left by an interrupted run is dropped first; otherwise it keeps an empty
+#     workspace in the middle of the list, the next run reuses it and Mod+<n> can land on it.
+#   - while you are on the empty last workspace there is no other empty one, so the run waits
+#     for you to leave it (up to 30 minutes, then skips this hour quietly).
+#   - if the workspace cannot be named (no jq, no NIRI_SOCKET), the run is skipped with exit 3
+#     rather than opening the window in front of you.
+# Return codes: 0 named, 1 cannot name, 2 you are on the empty last workspace.
+name_bot_workspace() {
+  local workspaces output last
+  workspaces=$(niri msg -j workspaces) || return 1
+  if jq -e 'any(.[]; .name == "bot" and .active_window_id == null)' <<<"$workspaces" >/dev/null; then
+    niri msg action unset-workspace-name bot || return 1
+    workspaces=$(niri msg -j workspaces) || return 1
   fi
-fi
+  if jq -e 'any(.[]; .name == "bot")' <<<"$workspaces" >/dev/null; then
+    echo "$(date '+%F %T') A \"bot\" workspace with a window on it already exists (another run?)."
+    return 1
+  fi
+  output=$(niri msg -j focused-output | jq -r '.name') || return 1
+  last=$(jq -c --arg o "$output" '[.[] | select(.output == $o)] | max_by(.idx)' <<<"$workspaces")
+  [ "$last" != null ] || return 1
+  jq -e '.is_active' <<<"$last" >/dev/null && return 2
+  niri msg action set-workspace-name --workspace "$(jq -r '.idx' <<<"$last")" bot || return 1
+}
 
+if [ -z "$NIRI_SOCKET" ] || ! command -v jq >/dev/null; then
+  echo "$(date '+%F %T') niri is running but NIRI_SOCKET or jq is missing, so the bot window cannot be kept off your screen; skipping this run."
+  exit 3
+fi
+waited=0
+while :; do
+  name_bot_workspace
+  case $? in
+    0) break ;;
+    1) echo "$(date '+%F %T') Could not name a background niri workspace \"bot\"; skipping this run."
+       exit 3 ;;
+  esac
+  if [ "$waited" -ge 1800 ]; then
+    echo "$(date '+%F %T') You stayed on the empty last niri workspace for 30 minutes; skipping this run."
+    exit 0
+  fi
+  sleep 15
+  waited=$((waited + 15))
+done
+[ "$waited" -gt 0 ] && echo "$(date '+%F %T') Waited ${waited}s for you to leave the empty last niri workspace."
+
+# Drop the name however the run ends, so no named empty workspace is left behind.
+trap 'niri msg action unset-workspace-name bot' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 ./linkedin-bot.AppImage
-rc=$?
-[ -n "$named" ] && niri msg action unset-workspace-name bot
-exit $rc
