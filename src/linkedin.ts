@@ -511,10 +511,13 @@ export class LinkedInBot {
         if (await sortButton.getAttribute('aria-expanded') === 'true') break;
       }
 
+      // On the first page of one older-layout run the menu had no Recent choice
+      // one second after the click, so give it a few more before giving up.
       const recentOption = layout.recentOption(this.page);
+      const shown = await recentOption.waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
 
-      if (await recentOption.count() === 0) {
-        console.log('Recent option not found in sort menu');
+      if (!shown) {
+        console.log(`Recent option not found in sort menu (menu open: ${await sortButton.getAttribute('aria-expanded')})`);
         await this.page.keyboard.press('Escape');
         return;
       }
