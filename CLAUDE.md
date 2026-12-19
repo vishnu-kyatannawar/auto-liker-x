@@ -46,16 +46,29 @@ Seven source files in `src/`, structured as two mirror-image bots plus shared lo
 
 The core trick (both bots): there is no local database of what's been liked. State lives in the platform itself via the like button's state. Each run:
 
-1. Scroll the page loading posts, scanning for the first already-liked post, which marks the boundary. On LinkedIn the boundary is the post's position in the list (company posts carry no id in the page since Dec 2026); on Instagram it is the post URL / shortcode.
+1. Scroll the page loading posts, scanning for the first already-liked post, which marks the boundary. On LinkedIn the boundary is the post's position in the list (posts in the newer Posts layout carry no id); on Instagram it is the post URL / shortcode.
 2. Everything ABOVE that boundary post is "new" and gets processed top-to-bottom; `likePost` re-checks the like state and skips anything already liked.
 3. If no liked post is ever found, all loaded posts are treated as new.
 
-This makes runs idempotent and stateless, but couples the bots tightly to each platform's DOM: selectors are the most fragile part of the codebase and the first suspect when "posts not found" or nothing gets liked. LinkedIn's (constants at the top of `linkedin.ts`):
+This makes runs idempotent and stateless, but couples the bots tightly to each platform's DOM: selectors are the most fragile part of the codebase and the first suspect when "posts not found" or nothing gets liked.
 
-- Posts: direct children of the `[data-testid^="organizationFeed"]` list that hold a reaction button (ads have none).
-- Like state: `button[aria-label^="Reaction button state"]` reads `...: no reaction` until liked, then names the reaction (`...: Like`). There is no `aria-pressed`. `likePost` re-reads the label after clicking and counts the like only if it changed.
+LinkedIn serves the bot's profile one of two company Posts page layouts and has switched between them from one run to the next (Dec 2026). Each is a `Layout` constant at the top of `linkedin.ts`; `detectLayout()` waits for the first post of either and the page is read through that one. The CSV and popup do not name the layout; the console log does ("Page layout: ...").
+
+Newer layout (`FEED_LAYOUT`, first seen Dec 2026):
+
+- Posts: direct children of the `[data-testid^="organizationFeed"]` list that hold a reaction button (ads have none). Posts carry no id.
+- Like state: `button[aria-label^="Reaction button state"]` reads `...: no reaction` until liked, then names the reaction (`...: Like`). There is no `aria-pressed`.
 - Sort: a `role="button"` element named "Sort by: Top" opens a `role="menu"` with a "Recent" `menuitem`.
-- Scrolling: the page scrolls inside `main#workspace`, not the window, so `scrollFeed` scrolls the feed's scrollable ancestor. A batch of about ten posts loads every four or five 1500px scrolls.
+- Scrolling: the page scrolls inside `main#workspace`, not the window. A batch of about ten posts loads every four or five 1500px scrolls.
+
+Older layout (`URN_LAYOUT`, served again from Dec 19 2026):
+
+- Posts: `div[data-urn*="activity"]`.
+- Like state: the first `button[aria-label*="Like"]` in the post ("Unreact Like" once liked) has `aria-pressed="true"` once liked.
+- Sort: a `<button>` reading "Sort by: Top" opens an artdeco dropdown whose "Recent" choice is a `.artdeco-dropdown__item` with `role="none"`, not a `menuitem`.
+- Scrolling: the window scrolls.
+
+In both, `likePost` re-reads the like state after clicking and counts the like only if it changed, and `scrollFeed` scrolls the posts' first scrollable ancestor, falling back to the document.
 
 Instagram uses SVG `aria-label` probes.
 

@@ -1,4 +1,4 @@
-import { chromium, Browser, BrowserContext, ElementHandle, Page } from 'playwright';
+import { chromium, Browser, BrowserContext, ElementHandle, Locator, Page } from 'playwright';
 import fs from 'fs';
 import path from 'path';
 import { windowOptions } from './browserWindow';
@@ -7,26 +7,59 @@ const CLOUDFLARE_FIX = 'Run the bot once with HEADLESS=false and tick "Verify yo
 const SIGN_IN_FIX = 'Run the bot once with HEADLESS=false and sign in.';
 const MAX_ERROR_SCREENSHOTS = 50;
 
-// LinkedIn's company Posts page (layout since Dec 2026). The post list is a
-// role="list" element whose data-testid starts with "organizationFeed"; each
-// direct child is a post or an ad, and only posts have a reaction button.
-const FEED = '[data-testid^="organizationFeed"]';
-const REACTION_BUTTON = 'button[aria-label^="Reaction button state"]';
-const POST = `${FEED} > div:has(${REACTION_BUTTON})`;
-
-// The reaction button reads "Reaction button state: no reaction" until the
-// viewer reacts, then names the reaction ("Reaction button state: Like").
-// It has no aria-pressed.
-function isReacted(label: string | null): boolean {
-  return !!label && label.startsWith('Reaction button state') && !/no reaction\s*$/i.test(label);
+// LinkedIn serves the bot's profile one of two company Posts page layouts and
+// switches between them from one run to the next (Dec 2026), so each page load
+// finds out which one it got and reads posts and like state through it.
+interface Layout {
+  name: string;
+  // A post, matched from the document; ads never match.
+  post: string;
+  // The post's Like button, matched inside the post.
+  likeButton: string;
+  isLiked(button: ElementHandle): Promise<boolean>;
+  // The "Recent" choice in the open "Sort by" menu.
+  recentOption(page: Page): Locator;
 }
 
-async function reactionLabel(post: ElementHandle): Promise<string | null> {
-  const button = await post.$(REACTION_BUTTON);
-  return button ? button.getAttribute('aria-label') : null;
+// Layout first seen in Dec 2026. The post list is a role="list" element whose
+// data-testid starts with "organizationFeed"; each direct child is a post or an
+// ad, and only posts have a reaction button. That button reads "Reaction button
+// state: no reaction" until the viewer reacts, then names the reaction
+// ("Reaction button state: Like"). It has no aria-pressed, and posts carry no id.
+const FEED_LAYOUT_BUTTON = 'button[aria-label^="Reaction button state"]';
+const FEED_LAYOUT: Layout = {
+  name: 'organizationFeed list',
+  post: `[data-testid^="organizationFeed"] > div:has(${FEED_LAYOUT_BUTTON})`,
+  likeButton: FEED_LAYOUT_BUTTON,
+  async isLiked(button) {
+    const label = await button.getAttribute('aria-label');
+    return !!label && label.startsWith('Reaction button state') && !/no reaction\s*$/i.test(label);
+  },
+  recentOption: (page) => page.getByRole('menuitem', { name: /^Recent$/ }).first(),
+};
+
+// The older layout, served again from Dec 19 2026. Each post is a div whose
+// data-urn names an activity. Its Like button is the first button inside it whose
+// label holds "Like" ("Unreact Like" once liked), and aria-pressed is "true" once
+// liked. The sort menu's choices are plain dropdown items, not menuitems.
+const URN_LAYOUT: Layout = {
+  name: 'data-urn posts',
+  post: 'div[data-urn*="activity"]',
+  likeButton: 'button[aria-label*="Like"]',
+  async isLiked(button) {
+    return await button.getAttribute('aria-pressed') === 'true';
+  },
+  recentOption: (page) => page.locator('.artdeco-dropdown__item', { hasText: /^\s*Recent\s*$/ }).first(),
+};
+
+const LAYOUTS = [FEED_LAYOUT, URN_LAYOUT];
+
+async function isPostLiked(layout: Layout, post: ElementHandle): Promise<boolean> {
+  const button = await post.$(layout.likeButton);
+  return !!button && layout.isLiked(button);
 }
 
-// Posts carry no id in the page, so logs name a post by its author and first words.
+// Logs name a post by its author and first words, since the newer layout has no id.
 async function describePost(post: ElementHandle): Promise<string> {
   const text = await post.evaluate((el) => (el as HTMLElement).innerText || '');
   return text.replace(/^\s*Feed post\s*/, '').replace(/\s+/g, ' ').trim().slice(0, 80);
@@ -194,18 +227,20 @@ export class LinkedInBot {
         return result;
       }
 
-      // Sort posts by Recent
-      await this.sortByRecent();
-
-      // Load posts until the first one already liked, the boundary of new posts.
-      await this.loadPostsUntilReacted();
-
-      const allPosts = await this.page.$$(POST);
+      // The monitored pages always have posts, so none in either layout means the
+      // page didn't render its feed (blocked, signed out, or a third layout).
+      const layout = await this.detectLayout();
+      let allPosts: ElementHandle[] = [];
+      if (layout) {
+        console.log(`Page layout: ${layout.name}`);
+        await this.sortByRecent(layout);
+        // Load posts until the first one already liked, the boundary of new posts.
+        await this.loadPostsUntilLiked(layout);
+        allPosts = await this.page.$$(layout.post);
+      }
       console.log(`Found ${allPosts.length} total posts on the page`);
 
-      // The monitored pages always have posts, so none at all means the page
-      // didn't render its feed (blocked, signed out, or a LinkedIn layout change).
-      if (allPosts.length === 0) {
+      if (!layout || allPosts.length === 0) {
         const shot = await this.saveErrorScreenshot(pageUrl);
         result.status = 'ERROR';
         result.errorMessage = `No posts found on the page (title: "${await this.page.title()}"); ` +
@@ -214,11 +249,11 @@ export class LinkedInBot {
         return result;
       }
 
-      // Posts carry no id in the page any more, so the boundary is a position:
-      // everything above the first reacted post is new (newest first).
+      // The boundary is a position, since the newer layout gives posts no id:
+      // everything above the first liked post is new (newest first).
       let firstReactedIndex = -1;
       for (let i = 0; i < allPosts.length; i++) {
-        if (isReacted(await reactionLabel(allPosts[i]))) {
+        if (await isPostLiked(layout, allPosts[i])) {
           firstReactedIndex = i;
           break;
         }
@@ -245,7 +280,7 @@ export class LinkedInBot {
           await this.page.waitForTimeout(500);
 
           // Like the post (it will check if already liked and skip if needed)
-          const liked = await this.likePost(post);
+          const liked = await this.likePost(layout, post);
 
           if (liked) {
             result.successfulLikes++;
@@ -286,16 +321,16 @@ export class LinkedInBot {
     }
   }
 
-  private async likePost(postElement: ElementHandle): Promise<boolean> {
+  private async likePost(layout: Layout, postElement: ElementHandle): Promise<boolean> {
     try {
-      const likeButton = await postElement.$(REACTION_BUTTON);
+      const likeButton = await postElement.$(layout.likeButton);
 
       if (!likeButton) {
         console.log('❌ Like button not found');
         return false;
       }
 
-      if (isReacted(await likeButton.getAttribute('aria-label'))) {
+      if (await layout.isLiked(likeButton)) {
         console.log('⚠️  Post already liked');
         return false;
       }
@@ -303,11 +338,10 @@ export class LinkedInBot {
       await likeButton.click();
       await this.page?.waitForTimeout(1000);
 
-      // The label is the only record of the like, so a click that didn't take
+      // The button is the only record of the like, so a click that didn't take
       // must not be counted as one.
-      const after = await likeButton.getAttribute('aria-label');
-      if (!isReacted(after)) {
-        console.log(`❌ Clicked Like but the button still reads "${after}"`);
+      if (!await layout.isLiked(likeButton)) {
+        console.log(`❌ Clicked Like but the button still reads "${await likeButton.getAttribute('aria-label')}"`);
         return false;
       }
       console.log('✓ Liked post');
@@ -318,7 +352,21 @@ export class LinkedInBot {
     }
   }
 
-  private async loadPostsUntilReacted(): Promise<void> {
+  // Waits for the first post of either layout; null when neither appears.
+  private async detectLayout(): Promise<Layout | null> {
+    if (!this.page) return null;
+    try {
+      await this.page.waitForSelector(LAYOUTS.map((l) => l.post).join(', '), { timeout: 15000 });
+    } catch {
+      return null;
+    }
+    for (const layout of LAYOUTS) {
+      if (await this.page.$(layout.post)) return layout;
+    }
+    return null;
+  }
+
+  private async loadPostsUntilLiked(layout: Layout): Promise<void> {
     if (!this.page) return;
 
     try {
@@ -330,13 +378,13 @@ export class LinkedInBot {
       const maxScrollAttempts = 50;
 
       while (scrollAttempts < maxScrollAttempts) {
-        const posts = await this.page.$$(POST);
+        const posts = await this.page.$$(layout.post);
         const currentPostCount = posts.length;
 
         console.log(`Checking ${currentPostCount} posts... (scroll attempt ${scrollAttempts + 1})`);
 
         for (let i = 0; i < posts.length; i++) {
-          if (isReacted(await reactionLabel(posts[i]))) {
+          if (await isPostLiked(layout, posts[i])) {
             console.log(`✓ Found liked post at index ${i}`);
             return;
           }
@@ -352,7 +400,7 @@ export class LinkedInBot {
 
         previousPostCount = currentPostCount;
 
-        lastScrollMoved = await this.scrollFeed(1500);
+        lastScrollMoved = await this.scrollFeed(layout, 1500);
         await this.page.waitForTimeout(3000); // let the next posts load
         scrollAttempts++;
       }
@@ -363,13 +411,14 @@ export class LinkedInBot {
     }
   }
 
-  // The Posts page scrolls inside its own container, not the window, so
-  // window.scrollBy does nothing there and no further posts load.
+  // The newer layout scrolls inside its own container, where window.scrollBy does
+  // nothing and no further posts load; the older one scrolls the window. So this
+  // scrolls the posts' first scrollable ancestor, else the document.
   // Returns false when the scroll area was already at the bottom.
-  private async scrollFeed(pixels: number): Promise<boolean> {
+  private async scrollFeed(layout: Layout, pixels: number): Promise<boolean> {
     if (!this.page) return false;
-    return this.page.evaluate(({ feedSelector, px }) => {
-      let el = document.querySelector(feedSelector)?.parentElement || null;
+    return this.page.evaluate(({ postSelector, px }) => {
+      let el = document.querySelector(postSelector)?.parentElement || null;
       while (el) {
         const overflow = getComputedStyle(el).overflowY;
         if ((overflow === 'auto' || overflow === 'scroll') && el.scrollHeight > el.clientHeight) break;
@@ -379,7 +428,7 @@ export class LinkedInBot {
       const before = scroller.scrollTop;
       scroller.scrollBy(0, px);
       return scroller.scrollTop !== before;
-    }, { feedSelector: FEED, px: pixels });
+    }, { postSelector: layout.post, px: pixels });
   }
 
   // Returns a reason when LinkedIn served a bot check or a sign-in wall instead of
@@ -435,13 +484,14 @@ export class LinkedInBot {
     }
   }
 
-  private async sortByRecent(): Promise<void> {
+  private async sortByRecent(layout: Layout): Promise<void> {
     if (!this.page) return;
 
     try {
       console.log('Sorting posts by Recent...');
 
-      // The control is a div with role="button" whose text reads "Sort by: Top".
+      // The control's text reads "Sort by: Top": a div with role="button" in the
+      // newer layout, a <button> in the older one.
       const sortButton = this.page.getByRole('button', { name: /^Sort by/ }).first();
 
       if (await sortButton.count() === 0) {
@@ -461,7 +511,7 @@ export class LinkedInBot {
         if (await sortButton.getAttribute('aria-expanded') === 'true') break;
       }
 
-      const recentOption = this.page.getByRole('menuitem', { name: /^Recent$/ }).first();
+      const recentOption = layout.recentOption(this.page);
 
       if (await recentOption.count() === 0) {
         console.log('Recent option not found in sort menu');
