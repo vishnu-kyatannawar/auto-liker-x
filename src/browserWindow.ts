@@ -3,8 +3,9 @@
 // Headless runs keep an emulated 1920x1080 viewport. A visible run (cron through
 // run-visible.sh) opens a real 1280x800 window with the page sized to it, so the
 // window and page sizes agree, and gives it the X11/Wayland class WINDOW_CLASS.
-// The KWin rule from setup-kwin-rule.sh matches that class to keep the window
-// from taking focus and to open it below other windows, off the taskbar.
+// The KWin rule from setup-kwin-rule.sh (KDE Plasma) and the niri rule from
+// setup-niri-rule.sh match it, as the window class or app-id, to keep the window
+// from taking focus and out of the way of the windows you are working in.
 export const WINDOW_CLASS = 'auto-liker-bot';
 
 const WINDOW_WIDTH = 1280;
